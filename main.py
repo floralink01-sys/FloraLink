@@ -38,8 +38,8 @@ def init_db():
 @dp.message(Command("start"))
 async def start(message: Message):
     await message.answer(
-        "🌱 Добро пожаловать в FloraLink!\n"
-        "Отправь код устройства, например FL-001."
+        "🌱 Welcome to FloraLink!\n"
+        "Please send your device code, for example FL-001."
     )
 
 
@@ -53,27 +53,38 @@ async def status(message: Message):
         ).fetchone()
 
     if not row:
-        await message.answer("Сначала отправь код устройства, например FL-001.")
+        await message.answer(
+            "Your device is not connected yet.\n"
+            "Please send your device code, for example FL-001."
+        )
         return
 
     device, plant, moisture, updated = row
 
     if moisture is None:
-        await message.answer(f"🌱 {plant}\nОжидаем первое измерение.")
+        await message.answer(
+            f"🌱 Plant: {plant}\n"
+            "Waiting for the first measurement..."
+        )
         return
 
-    threshold = 15 if plant == "Cactus" else (
+    threshold = 15 if plant in ("Cactus", "Succulents") else (
         50 if plant in ("Fern", "Spathiphyllum") else 35
     )
-    state = "⚠️ Требуется полив" if moisture < threshold else "✅ Норма"
+
+    state = (
+        "⚠️ Watering required"
+        if moisture < threshold
+        else "✅ Moisture level is normal"
+    )
 
     await message.answer(
-        f"🌱 FloraLink\n"
-        f"Растение: {plant}\n"
-        f"Влажность: {moisture}%\n"
-        f"Статус: {state}\n"
-        f"Устройство: {device}\n"
-        f"Обновлено: {updated}"
+        f"🌱 FloraLink Status\n"
+        f"Plant: {plant}\n"
+        f"Moisture: {moisture}%\n"
+        f"Status: {state}\n"
+        f"Device: {device}\n"
+        f"Last updated: {updated} UTC"
     )
 
 
@@ -82,6 +93,10 @@ async def bind_device(message: Message):
     device_id = message.text.strip().upper()
 
     if not device_id.startswith("FL-"):
+        await message.answer(
+            "Invalid device code.\n"
+            "Please enter a code such as FL-001."
+        )
         return
 
     with db() as con:
@@ -102,8 +117,8 @@ async def bind_device(message: Message):
             )
 
     await message.answer(
-        f"✅ Устройство {device_id} привязано!\n"
-        "Используй /status для проверки."
+        f"✅ Device {device_id} successfully connected!\n"
+        "Use /status to check soil moisture."
     )
 
 
@@ -120,6 +135,10 @@ async def lifespan(app: FastAPI):
     yield
     await dp.stop_polling()
     polling.cancel()
+    try:
+        await polling
+    except asyncio.CancelledError:
+        pass
     await bot.session.close()
 
 
@@ -144,7 +163,7 @@ async def receive_data(
 
     with db() as con:
         row = con.execute(
-            "SELECT chat_id FROM devices WHERE device_id=?",
+            "SELECT chat_id, plant_name FROM devices WHERE device_id=?",
             (data.device_id,)
         ).fetchone()
 
@@ -161,5 +180,20 @@ async def receive_data(
                 "updated_at=datetime('now') WHERE device_id=?",
                 (data.moisture, data.device_id)
             )
+
+            chat_id, plant = row
+
+            threshold = 15 if plant in ("Cactus", "Succulents") else (
+                50 if plant in ("Fern", "Spathiphyllum") else 35
+            )
+
+            if chat_id and data.moisture < threshold:
+                await bot.send_message(
+                    chat_id,
+                    f"⚠️ Watering required!\n"
+                    f"Plant: {plant}\n"
+                    f"Soil moisture: {data.moisture}%\n"
+                    f"Please water your plant."
+                )
 
     return {"status": "ok"}
