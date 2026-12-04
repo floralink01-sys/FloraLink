@@ -2,3 +2,4 @@
 fastapi
 uvicorn[standard]
 aiogram>=3.13,<4
+openai
