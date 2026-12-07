@@ -1,497 +1,306 @@
 import os
 import asyncio
 import sqlite3
-import base64
-import json
-
-from io import BytesIO
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
 from fastapi import FastAPI, Header, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher
 from aiogram.filters import Command
 from aiogram.types import Message
 
-from openai import AsyncOpenAI
+
+# =====================================
+# SETTINGS
+# =====================================
+
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+DEVICE_API_KEY = os.getenv("DEVICE_API_KEY")
+DATABASE_PATH = os.getenv("DATABASE_PATH", "flora.db")
+
+if not BOT_TOKEN:
+    raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured")
+
+if not DEVICE_API_KEY:
+    raise RuntimeError("DEVICE_API_KEY is not configured")
 
 
-# ==========================================
-# CONFIGURATION
-# ==========================================
-
-TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-DEVICE_KEY = os.environ["DEVICE_API_KEY"]
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-
-DB = "flora.db"
-
-SERVER_URL = "https://floralink.onrender.com"
-
-bot = Bot(token=TOKEN)
+bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-ai_client = (
-    AsyncOpenAI(api_key=OPENAI_API_KEY)
-    if OPENAI_API_KEY
-    else None
-)
 
-
-# ==========================================
+# =====================================
 # DATABASE
-# ==========================================
+# =====================================
 
-@contextmanager
-def db():
-    con = sqlite3.connect(DB, timeout=30)
-    try:
-        yield con
-        con.commit()
-    except Exception:
-        con.rollback()
-        raise
-    finally:
-        con.close()
+def get_db():
+    connection = sqlite3.connect(DATABASE_PATH)
+    connection.row_factory = sqlite3.Row
+    return connection
 
 
 def init_db():
-    with db() as con:
-        con.execute("""
-                    CREATE TABLE IF NOT EXISTS devices (
-                                                           device_id TEXT PRIMARY KEY,
-                                                           chat_id INTEGER,
-                                                           plant_name TEXT DEFAULT 'Monstera',
-                                                           last_moisture INTEGER,
-                                                           updated_at TEXT
-                    )
-                    """)
+    with get_db() as db:
+        db.execute("""
+                   CREATE TABLE IF NOT EXISTS devices (
+                                                          device_id TEXT PRIMARY KEY,
+                                                          chat_id INTEGER,
+                                                          plant_name TEXT DEFAULT 'Monstera',
+                                                          last_moisture REAL,
+                                                          updated_at TEXT
+                   )
+                   """)
+        db.commit()
 
 
-def get_threshold(plant):
-    plant = (plant or "").lower()
+# =====================================
+# MOISTURE SETTINGS
+# =====================================
 
-    if any(name in plant for name in (
-            "cactus", "succulent", "кактус", "суккулент"
-    )):
+def get_threshold(plant_name):
+    plant = (plant_name or "").lower()
+
+    if "cactus" in plant or "succulent" in plant:
         return 15
 
-    if any(name in plant for name in (
-            "fern", "spathiphyllum", "папоротник", "спатифиллум"
-    )):
+    if "fern" in plant or "spathiphyllum" in plant:
         return 50
 
     return 35
 
 
-# ==========================================
-# START COMMAND
-# ==========================================
+def get_moisture_status(moisture, plant_name):
+    threshold = get_threshold(plant_name)
+
+    if moisture < threshold:
+        return "Watering may be needed"
+
+    return "Moisture level is OK"
+
+
+# =====================================
+# TELEGRAM COMMANDS
+# =====================================
 
 @dp.message(Command("start"))
-async def start(message: Message):
+async def start_command(message: Message):
     await message.answer(
-        "🌱 Welcome to FloraLink!\n\n"
-        "Send your device code to connect it "
-        "(for example: FL-001).\n\n"
-        "You can also send a plant photo to identify it.\n\n"
-        "Commands:\n"
-        "/status - Check soil moisture"
+        "Welcome to FloraLink!\n\n"
+        "Available commands:\n"
+        "/bind FL-001 - connect your device\n"
+        "/status - check current soil moisture\n\n"
+        "You will receive an automatic message "
+        "every time your ESP32 sends new data."
     )
 
 
-# ==========================================
-# STATUS COMMAND
-# ==========================================
+@dp.message(Command("bind"))
+async def bind_command(message: Message):
+    parts = (message.text or "").split(maxsplit=1)
 
-@dp.message(Command("status"))
-async def status(message: Message):
-
-    with db() as con:
-        row = con.execute(
-            """
-            SELECT device_id, plant_name, last_moisture, updated_at
-            FROM devices
-            WHERE chat_id=?
-            """,
-            (message.chat.id,)
-        ).fetchone()
-
-    if not row:
+    if len(parts) != 2:
         await message.answer(
-            "Your device is not connected yet.\n"
-            "Please send your device code, for example FL-001."
+            "Please use this format:\n"
+            "/bind FL-001"
         )
         return
 
-    device, plant, moisture, updated = row
-
-    if moisture is None:
-        await message.answer(
-            f"🌱 Plant: {plant}\n"
-            "Waiting for the first measurement..."
-        )
-        return
-
-    threshold = get_threshold(plant)
-
-    state = (
-        "⚠️ Watering required"
-        if moisture < threshold
-        else "✅ Moisture level is normal"
-    )
-
-    await message.answer(
-        f"🌱 FloraLink Status\n"
-        f"Plant: {plant}\n"
-        f"Moisture: {moisture}%\n"
-        f"Status: {state}\n"
-        f"Device: {device}\n"
-        f"Last updated: {updated} UTC"
-    )
-
-
-# ==========================================
-# PHOTO HANDLER - OPENAI VISION
-# ==========================================
-
-@dp.message(F.photo)
-async def photo_handler(message: Message):
-
-    if ai_client is None:
-        await message.answer(
-            "Plant identification is currently unavailable. "
-            "Please contact the administrator."
-        )
-        return
-
-    await message.answer("🔍 Identifying your plant...")
-
-    try:
-        photo = message.photo[-1]
-
-        image_data = BytesIO()
-
-        await bot.download(
-            photo,
-            destination=image_data
-        )
-
-        image_data.seek(0)
-
-        encoded_image = base64.b64encode(
-            image_data.getvalue()
-        ).decode("utf-8")
-
-        response = await ai_client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a professional indoor plant expert. "
-                        "Identify plants carefully. "
-                        "Do not invent an identification if the image "
-                        "is unclear. Respond in English only. "
-                        "Return valid JSON with these fields: "
-                        "plant_name, moisture_range, tips. "
-                        "The tips field must contain exactly two "
-                        "short care tips."
-                    )
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": (
-                                "Identify the indoor plant in this photo. "
-                                "Give its recommended soil moisture range "
-                                "in percent and two short care tips. "
-                                "Keep the response concise."
-                            )
-                        },
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": (
-                                        "data:image/jpeg;base64,"
-                                        + encoded_image
-                                )
-                            }
-                        }
-                    ]
-                }
-            ],
-            response_format={"type": "json_object"},
-            max_tokens=250
-        )
-
-        result = json.loads(
-            response.choices[0].message.content
-        )
-
-        plant = str(result.get("plant_name", "Unknown plant"))
-        moisture_range = str(
-            result.get("moisture_range", "Not available")
-        )
-
-        tips = result.get("tips", [])
-
-        if not isinstance(tips, list):
-            tips = []
-
-        tips = [str(tip) for tip in tips[:2]]
-
-        # Save plant name for the connected device
-        with db() as con:
-            con.execute(
-                """
-                UPDATE devices
-                SET plant_name=?
-                WHERE chat_id=?
-                """,
-                (plant, message.chat.id)
-            )
-
-        answer = (
-            f"🌿 Plant identified!\n\n"
-            f"Plant: {plant}\n"
-            f"Recommended soil moisture: {moisture_range}\n\n"
-            f"Care tips:\n"
-        )
-
-        if tips:
-            for index, tip in enumerate(tips, 1):
-                answer += f"{index}. {tip}\n"
-        else:
-            answer += "Care tips are unavailable.\n"
-
-        await message.answer(answer[:4000])
-
-    except Exception as error:
-        print("PHOTO ERROR:", repr(error))
-
-        await message.answer(
-            "Sorry, I could not identify this plant. "
-            "Please try sending another photo."
-        )
-
-
-# ==========================================
-# CONNECT DEVICE
-# ==========================================
-
-@dp.message(lambda m: m.text and not m.text.startswith("/"))
-async def bind_device(message: Message):
-
-    device_id = message.text.strip().upper()
+    device_id = parts[1].strip().upper()
 
     if not device_id.startswith("FL-"):
         await message.answer(
-            "Invalid device code.\n"
-            "Please enter a code such as FL-001."
+            "Invalid device ID. Example: FL-001"
         )
         return
 
-    with db() as con:
+    with get_db() as db:
+        db.execute("""
+                   INSERT INTO devices (device_id, chat_id)
+                   VALUES (?, ?)
+                       ON CONFLICT(device_id)
+            DO UPDATE SET chat_id = excluded.chat_id
+                   """, (device_id, message.chat.id))
 
-        row = con.execute(
-            "SELECT device_id FROM devices WHERE device_id=?",
-            (device_id,)
-        ).fetchone()
-
-        if row:
-            con.execute(
-                """
-                UPDATE devices
-                SET chat_id=?
-                WHERE device_id=?
-                """,
-                (message.chat.id, device_id)
-            )
-        else:
-            con.execute(
-                """
-                INSERT INTO devices(device_id, chat_id)
-                VALUES (?, ?)
-                """,
-                (device_id, message.chat.id)
-            )
+        db.commit()
 
     await message.answer(
-        f"✅ Device {device_id} successfully connected!\n"
-        "Use /status to check soil moisture."
+        f"Device {device_id} has been connected successfully!"
     )
 
 
-# ==========================================
-# ESP32 DATA MODEL
-# ==========================================
+@dp.message(Command("status"))
+async def status_command(message: Message):
+    with get_db() as db:
+        devices = db.execute("""
+                             SELECT device_id, plant_name, last_moisture, updated_at
+                             FROM devices
+                             WHERE chat_id = ?
+                             ORDER BY device_id
+                             """, (message.chat.id,)).fetchall()
+
+    if not devices:
+        await message.answer(
+            "No devices connected yet.\n"
+            "Use /bind FL-001 to connect a device."
+        )
+        return
+
+    for device in devices:
+        if device["last_moisture"] is None:
+            await message.answer(
+                f"Device: {device['device_id']}\n"
+                "No measurements received yet."
+            )
+            continue
+
+        moisture = device["last_moisture"]
+        plant = device["plant_name"] or "Monstera"
+        status = get_moisture_status(moisture, plant)
+
+        await message.answer(
+            f"FloraLink Status\n\n"
+            f"Device: {device['device_id']}\n"
+            f"Plant: {plant}\n"
+            f"Soil moisture: {moisture:.1f}%\n"
+            f"Status: {status}\n"
+            f"Last update: {device['updated_at']}"
+        )
+
+
+# =====================================
+# API DATA MODEL
+# =====================================
 
 class MoistureData(BaseModel):
     device_id: str
-    moisture: int
+    moisture: float = Field(ge=0, le=100)
     raw: int
 
 
-# ==========================================
-# APPLICATION LIFESPAN
-# ==========================================
+# =====================================
+# FASTAPI
+# =====================================
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-
     init_db()
 
-    polling = asyncio.create_task(
-        dp.start_polling(
-            bot,
-            handle_signals=False,
-            close_bot_session=False
-        )
+    polling_task = asyncio.create_task(
+        dp.start_polling(bot)
     )
 
     yield
 
     await dp.stop_polling()
-
-    polling.cancel()
-
-    with suppress(asyncio.CancelledError):
-        await polling
-
+    await polling_task
     await bot.session.close()
 
-    if ai_client:
-        await ai_client.close()
-
-
-# ==========================================
-# FASTAPI APPLICATION
-# ==========================================
 
 app = FastAPI(
     title="FloraLink API",
-    lifespan=lifespan,
-    telemetry={
-        "logs": False,
-        "metrics": False,
-        "tracing": False
-    }
+    lifespan=lifespan
 )
 
 
-# ==========================================
-# HOME PAGE
-# ==========================================
-
 @app.get("/")
 async def home():
-
     return {
         "project": "FloraLink",
         "status": "online"
     }
 
 
-# ==========================================
-# RECEIVE ESP32 MOISTURE DATA
-# ==========================================
-
 @app.post("/api/moisture")
-async def receive_data(
+async def receive_moisture(
         data: MoistureData,
-        x_device_key: str = Header(default="")
+        x_device_key: str = Header(None, alias="X-Device-Key")
 ):
-
-    if x_device_key != DEVICE_KEY:
+    # Check device API key
+    if x_device_key != DEVICE_API_KEY:
         raise HTTPException(
             status_code=401,
-            detail="Unauthorized"
+            detail="Invalid device API key"
         )
 
-    if not 0 <= data.moisture <= 100:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid moisture"
-        )
+    device_id = data.device_id.strip().upper()
 
-    if not data.device_id.startswith("FL-"):
+    if not device_id.startswith("FL-"):
         raise HTTPException(
             status_code=400,
             detail="Invalid device ID"
         )
 
-    notification = None
+    updated_at = datetime.now(
+        timezone.utc
+    ).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-    with db() as con:
+    # Save the new measurement
+    with get_db() as db:
+        db.execute("""
+                   INSERT INTO devices (
+                       device_id,
+                       plant_name,
+                       last_moisture,
+                       updated_at
+                   )
+                   VALUES (?, 'Monstera', ?, ?)
 
-        row = con.execute(
-            """
-            SELECT chat_id, plant_name, last_moisture
-            FROM devices
-            WHERE device_id=?
-            """,
-            (data.device_id,)
-        ).fetchone()
+                       ON CONFLICT(device_id)
+            DO UPDATE SET
+                       last_moisture = excluded.last_moisture,
+                                          updated_at = excluded.updated_at
+                   """, (
+                       device_id,
+                       data.moisture,
+                       updated_at
+                   ))
 
-        if not row:
+        db.commit()
 
-            con.execute(
-                """
-                INSERT INTO devices (
-                    device_id,
-                    last_moisture,
-                    updated_at
-                )
-                VALUES (?, ?, datetime('now'))
-                """,
-                (data.device_id, data.moisture)
-            )
+        device = db.execute("""
+                            SELECT chat_id, plant_name
+                            FROM devices
+                            WHERE device_id = ?
+                            """, (device_id,)).fetchone()
 
-        else:
+    # Send a Telegram message after EVERY measurement
+    if device and device["chat_id"]:
+        plant = device["plant_name"] or "Monstera"
+        status = get_moisture_status(
+            data.moisture,
+            plant
+        )
 
-            chat_id, plant, previous_moisture = row
-
-            threshold = get_threshold(plant)
-
-            became_dry = (
-                                 previous_moisture is None
-                                 or previous_moisture >= threshold
-                         ) and data.moisture < threshold
-
-            con.execute(
-                """
-                UPDATE devices
-                SET last_moisture=?,
-                    updated_at=datetime('now')
-                WHERE device_id=?
-                """,
-                (data.moisture, data.device_id)
-            )
-
-            if chat_id and became_dry:
-
-                notification = (
-                    chat_id,
-                    f"⚠️ Watering required!\n"
-                    f"Plant: {plant}\n"
-                    f"Soil moisture: {data.moisture}%\n"
-                    f"Please water your plant."
-                )
-
-    if notification:
+        telegram_text = (
+            "FloraLink — New Measurement\n\n"
+            f"Device: {device_id}\n"
+            f"Plant: {plant}\n"
+            f"Soil moisture: {data.moisture:.1f}%\n"
+            f"Raw sensor value: {data.raw}\n"
+            f"Status: {status}\n"
+            f"Updated: {updated_at}"
+        )
 
         try:
-            await bot.send_message(*notification)
-
+            await bot.send_message(
+                chat_id=device["chat_id"],
+                text=telegram_text
+            )
         except Exception as error:
-            print("TELEGRAM NOTIFICATION ERROR:", repr(error))
+            print(
+                f"Telegram notification failed: {error}"
+            )
+
+    print(
+        f"Received {device_id}: "
+        f"{data.moisture}% (raw={data.raw})"
+    )
 
     return {
         "status": "ok",
-        "device_id": data.device_id,
-        "moisture": data.moisture
+        "device_id": device_id,
+        "moisture": data.moisture,
+        "raw": data.raw
     }
