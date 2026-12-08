@@ -240,4 +240,167 @@ def check_device_key(key):
 # ESP32: CHECK PENDING COMMAND
 # =====================================
 
-@app_placeholder
+
+# =====================================
+# FASTAPI APPLICATION
+# =====================================
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+
+    init_db()
+
+    polling_task = None
+
+    if bot:
+        polling_task = asyncio.create_task(
+            dp.start_polling(bot)
+        )
+
+    yield
+
+    if bot:
+        await dp.stop_polling()
+
+        if polling_task:
+            await polling_task
+
+        await bot.session.close()
+
+
+app = FastAPI(
+    title="FloraLink API",
+    lifespan=lifespan
+)
+
+
+@app.get("/")
+async def home():
+    return {
+        "project": "FloraLink",
+        "status": "online"
+    }
+
+
+@app.get("/api/command")
+async def get_command(
+        device_id: str,
+        x_device_key: str = Header(
+            default=None,
+            alias="X-Device-Key"
+        )
+):
+
+    if not check_device_key(x_device_key):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid device key"
+        )
+
+    with get_db() as db:
+
+        device = db.execute("""
+                            SELECT pending_measure
+                            FROM devices
+                            WHERE device_id = ?
+                            """, (device_id,)).fetchone()
+
+        if not device:
+            return {"measure": False}
+
+        pending = bool(device["pending_measure"])
+
+        if pending:
+            db.execute("""
+                       UPDATE devices
+                       SET pending_measure = 0
+                       WHERE device_id = ?
+                       """, (device_id,))
+
+    return {"measure": pending}
+
+
+# =====================================
+# ESP32: RECEIVE MEASUREMENT
+# =====================================
+
+@app.post("/api/moisture")
+async def receive_moisture(
+        data: MoistureData,
+        x_device_key: str = Header(
+            default=None,
+            alias="X-Device-Key"
+        )
+):
+
+    if not check_device_key(x_device_key):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid device key"
+        )
+
+    device_id = data.device_id.strip().upper()
+
+    if not device_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Device ID is required"
+        )
+
+    updated_at = datetime.now(
+        timezone.utc
+    ).isoformat()
+
+    with get_db() as db:
+
+        db.execute("""
+                   INSERT INTO devices (
+                       device_id,
+                       plant_name,
+                       last_moisture,
+                       raw,
+                       updated_at
+                   )
+                   VALUES (?, 'Monstera', ?, ?, ?)
+
+                       ON CONFLICT(device_id)
+            DO UPDATE SET
+                       last_moisture = excluded.last_moisture,
+                                          raw = excluded.raw,
+                                          updated_at = excluded.updated_at
+                   """, (
+                       device_id,
+                       data.moisture,
+                       data.raw,
+                       updated_at
+                   ))
+
+        device = db.execute("""
+                            SELECT chat_id
+                            FROM devices
+                            WHERE device_id = ?
+                            """, (device_id,)).fetchone()
+
+    # Notify Telegram after every measurement
+    if bot and device and device["chat_id"]:
+
+        try:
+            await bot.send_message(
+                device["chat_id"],
+                f"FloraLink update\n\n"
+                f"Device: {device_id}\n"
+                f"Soil moisture: {data.moisture:.1f}%\n"
+                f"Raw value: {data.raw}\n"
+                f"Updated: {updated_at}"
+            )
+
+        except Exception as error:
+            print("Telegram notification error:", error)
+
+    return {
+        "success": True,
+        "device_id": device_id,
+        "moisture": data.moisture,
+        "raw": data.raw
+    }
+
