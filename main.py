@@ -1,789 +1,221 @@
-import asyncio
-import base64
-import io
-import logging
 import os
-import re
-import secrets
 import sqlite3
-from contextlib import asynccontextmanager, contextmanager
-from datetime import datetime, timedelta, timezone
+import asyncio
+from datetime import datetime, timezone
+from contextlib import asynccontextmanager
 from typing import Optional
-from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, Header, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+from dotenv import load_dotenv
 
-from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command
+from aiogram import Bot, Dispatcher
+from aiogram.filters import Command, CommandObject
 from aiogram.types import Message
+from aiogram.enums import ParseMode
 
-try:
-    from openai import AsyncOpenAI
-except ImportError:  # the bot still works without photo recognition
-    AsyncOpenAI = None
+load_dotenv()
 
-logging.basicConfig(level=logging.INFO)
-log = logging.getLogger("floralink")
+# ==================== CONFIG ====================
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+DB_PATH = "floralink.db"
+DRY_RAW = 75
+WET_RAW = 600
 
-
-# =====================================
-# SETTINGS
-# =====================================
-
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-DEVICE_API_KEY = os.getenv("DEVICE_API_KEY")
-
-# On Render set DB_PATH to a path on a persistent disk (e.g. /data/flora.db)
-DB_PATH = os.getenv("DB_PATH", "flora.db")
-
-# RAW -> percent calibration (adjust after real tests)
-DRY_RAW = int(os.getenv("DRY_RAW", "75"))     # 0 %
-WET_RAW = int(os.getenv("WET_RAW", "600"))    # 100 %
-
-# Hourly schedule. The device wakes every 20 min, so a measurement is
-# considered "due" 10 min before the exact hour mark.
-SCHEDULE_STEP = timedelta(minutes=60)
-SCHEDULE_TOLERANCE = timedelta(minutes=10)
-
-DEFAULT_PLANT = "Monstera"
-DEFAULT_MIN = 35.0
-DEFAULT_MAX = 55.0
-
-LOCAL_TZ = ZoneInfo(os.getenv("BOT_TIMEZONE", "Europe/Riga"))
-
-# Vision model: any OpenAI-compatible API
-VISION_API_KEY = os.getenv("VISION_API_KEY") or os.getenv("OPENAI_API_KEY")
-VISION_BASE_URL = os.getenv("VISION_BASE_URL") or None   # None = OpenAI
-VISION_MODEL = os.getenv("VISION_MODEL", "gpt-4o-mini")
-
-bot = Bot(token=TELEGRAM_BOT_TOKEN) if TELEGRAM_BOT_TOKEN else None
-dp = Dispatcher()
-
-vision_client = None
-if AsyncOpenAI and VISION_API_KEY:
-    vision_client = AsyncOpenAI(
-        api_key=VISION_API_KEY,
-        base_url=VISION_BASE_URL,
-        timeout=60,
-    )
-
-
-# =====================================
-# HELPERS
-# =====================================
-
-def now_utc() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def iso(dt: datetime) -> str:
-    # Always the same format, so string comparison works
-    return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
-
-
-def parse_iso(value: str) -> datetime:
-    return datetime.fromisoformat(value)
-
-
-def fmt_local(value: Optional[str]) -> str:
-    if not value:
-        return "—"
-    return parse_iso(value).astimezone(LOCAL_TZ).strftime("%d.%m %H:%M")
-
-
-def raw_to_percent(raw: int) -> float:
-    if WET_RAW == DRY_RAW:
-        return 0.0
-    percent = (raw - DRY_RAW) / (WET_RAW - DRY_RAW) * 100
-    return round(max(0.0, min(100.0, percent)), 1)
-
-
-def moisture_state(moisture: float, min_m: float, max_m: float) -> str:
-    if moisture < min_m:
-        return "low"
-    if moisture > max_m:
-        return "high"
-    return "ok"
-
-
-STATE_TEXT = {
-    "ok": "within range",
-    "low": "below range",
-    "high": "above range",
-}
-
-
-def normalize_device_id(value: str) -> str:
-    device_id = (value or "").strip().upper()
-    if not re.fullmatch(r"[A-Z0-9_-]{1,32}", device_id):
-        raise HTTPException(status_code=400, detail="Invalid device ID")
-    return device_id
-
-
-def advance_schedule(next_iso: Optional[str], measured_at: datetime) -> datetime:
-    """Next hourly slot. The hourly grid is not shifted by extra measurements."""
-    if not next_iso:
-        return measured_at + SCHEDULE_STEP
-
-    next_at = parse_iso(next_iso)
-
-    # Device was offline for a long time: start a new grid
-    if measured_at - next_at > SCHEDULE_STEP:
-        return measured_at + SCHEDULE_STEP
-
-    while next_at - SCHEDULE_TOLERANCE <= measured_at:
-        next_at += SCHEDULE_STEP
-
-    return next_at
-
-
-# =====================================
-# DATABASE
-# =====================================
-
-@contextmanager
+# ==================== DATABASE ====================
 def get_db():
-    db = sqlite3.connect(DB_PATH, timeout=10)
-    db.row_factory = sqlite3.Row
-
-    try:
-        yield db
-        db.commit()
-    finally:
-        db.close()
-
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 def init_db():
-    with get_db() as db:
-
-        db.execute("""
-                   CREATE TABLE IF NOT EXISTS devices (
-                                                          device_id TEXT PRIMARY KEY,
-                                                          chat_id INTEGER,
-                                                          plant_name TEXT DEFAULT 'Monstera',
-                                                          min_moisture REAL DEFAULT 35,
-                                                          max_moisture REAL DEFAULT 55,
-                                                          last_raw INTEGER,
-                                                          last_moisture REAL,
-                                                          updated_at TEXT,
-                                                          pending_measure INTEGER DEFAULT 0,
-                                                          next_measure_at TEXT,
-                                                          alert_state TEXT DEFAULT 'ok'
-                   )
-                   """)
-
-        # Upgrade an older database without losing data
-        columns = {
-            row["name"]
-            for row in db.execute("PRAGMA table_info(devices)").fetchall()
-        }
-
-        new_columns = {
-            "min_moisture": "REAL DEFAULT 35",
-            "max_moisture": "REAL DEFAULT 55",
-            "last_raw": "INTEGER",
-            "pending_measure": "INTEGER DEFAULT 0",
-            "next_measure_at": "TEXT",
-            "alert_state": "TEXT DEFAULT 'ok'",
-        }
-
-        for name, definition in new_columns.items():
-            if name not in columns:
-                db.execute(f"ALTER TABLE devices ADD COLUMN {name} {definition}")
-
-        if "raw" in columns:
-            db.execute("""
-                       UPDATE devices
-                       SET last_raw = raw
-                       WHERE last_raw IS NULL AND raw IS NOT NULL
-                       """)
-
-        db.execute("""
-                   CREATE TABLE IF NOT EXISTS measurements (
-                                                               id INTEGER PRIMARY KEY AUTOINCREMENT,
-                                                               device_id TEXT NOT NULL,
-                                                               raw INTEGER NOT NULL,
-                                                               moisture REAL NOT NULL,
-                                                               measured_at TEXT NOT NULL,
-                                                               measurement_type TEXT NOT NULL
-                   )
-                   """)
-
-        db.execute("""
-                   CREATE INDEX IF NOT EXISTS idx_measurements_device_time
-                       ON measurements (device_id, measured_at)
-                   """)
-
-        db.execute("""
-                   CREATE TABLE IF NOT EXISTS users (
-                                                        chat_id INTEGER PRIMARY KEY,
-                                                        device_id TEXT,
-                                                        created_at TEXT
-                   )
-                   """)
-
-
-def get_user_device(db, chat_id: int):
-    return db.execute(
-        "SELECT * FROM devices WHERE chat_id = ?", (chat_id,)
-    ).fetchone()
-
-
-def device_range(device) -> tuple:
-    min_m = device["min_moisture"]
-    max_m = device["max_moisture"]
-    return (
-        DEFAULT_MIN if min_m is None else min_m,
-        DEFAULT_MAX if max_m is None else max_m,
-    )
-
-
-# =====================================
-# TELEGRAM: START
-# =====================================
-
-@dp.message(Command("start"))
-async def start_command(message: Message):
-
-    with get_db() as db:
-        db.execute("""
-                   INSERT OR IGNORE INTO users (chat_id, created_at)
-            VALUES (?, ?)
-                   """, (message.chat.id, iso(now_utc())))
-
-    await message.answer(
-        "Welcome to FloraLink! I monitor the soil moisture of your "
-        "houseplant.\n\n"
-        "Commands:\n"
-        "/bind FL-001 - connect a device\n"
-        "/status - request a new measurement\n"
-        "/unbind - disconnect the device\n\n"
-        "Send me a photo of your plant and I will identify it and set "
-        "a suitable moisture range.\n\n"
-        "I message you on my own only when the moisture goes out of range."
-    )
-
-
-# =====================================
-# TELEGRAM: BIND / UNBIND
-# =====================================
-
-@dp.message(Command("bind"))
-async def bind_command(message: Message):
-
-    parts = (message.text or "").split(maxsplit=1)
-
-    if len(parts) != 2:
-        await message.answer("Please use this format:\n/bind FL-001")
-        return
-
-    device_id = parts[1].strip().upper()
-    chat_id = message.chat.id
-
-    with get_db() as db:
-
-        mine = get_user_device(db, chat_id)
-        device = db.execute(
-            "SELECT * FROM devices WHERE device_id = ?", (device_id,)
-        ).fetchone()
-
-        if mine and mine["device_id"] == device_id:
-            reply = f"Device {device_id} is already connected to you."
-
-        elif mine:
-            reply = (
-                f"Your account already has device {mine['device_id']}. "
-                "One account can have only one device.\n"
-                "To connect another one, send /unbind first."
-            )
-
-        elif not device or device["updated_at"] is None:
-            reply = (
-                f"Device {device_id} was not found.\n\n"
-                "Power on the sensor and wait for its first measurement "
-                "(it is sent right after power-on), then try again."
-            )
-
-        elif device["chat_id"] and device["chat_id"] != chat_id:
-            reply = f"Device {device_id} is already connected to another user."
-
-        else:
-            db.execute(
-                "UPDATE devices SET chat_id = ?, alert_state = 'ok' "
-                "WHERE device_id = ?",
-                (chat_id, device_id),
-            )
-            db.execute("""
-                       INSERT INTO users (chat_id, device_id, created_at)
-                       VALUES (?, ?, ?)
-                           ON CONFLICT(chat_id) DO UPDATE SET device_id = excluded.device_id
-                       """, (chat_id, device_id, iso(now_utc())))
-
-            min_m, max_m = device_range(device)
-            reply = (
-                f"Device {device_id} has been connected!\n\n"
-                f"Plant: {device['plant_name'] or DEFAULT_PLANT}\n"
-                f"Moisture range: {min_m:.0f}-{max_m:.0f}%\n"
-                f"Last measurement: {device['last_moisture']:.1f}% "
-                f"({fmt_local(device['updated_at'])})\n\n"
-                "Send a photo of your plant to set the plant and its "
-                "range automatically."
-            )
-
-    await message.answer(reply)
-
-
-@dp.message(Command("unbind"))
-async def unbind_command(message: Message):
-
-    chat_id = message.chat.id
-
-    with get_db() as db:
-        device = get_user_device(db, chat_id)
-
-        if not device:
-            reply = "You have no connected device."
-        else:
-            db.execute("""
-                       UPDATE devices
-                       SET chat_id = NULL, pending_measure = 0, alert_state = 'ok'
-                       WHERE device_id = ?
-                       """, (device["device_id"],))
-            db.execute(
-                "UPDATE users SET device_id = NULL WHERE chat_id = ?",
-                (chat_id,),
-            )
-            reply = f"Device {device['device_id']} has been disconnected."
-
-    await message.answer(reply)
-
-
-# =====================================
-# TELEGRAM: STATUS
-# =====================================
-
-@dp.message(Command("status"))
-async def status_command(message: Message):
-
-    with get_db() as db:
-
-        device = get_user_device(db, message.chat.id)
-
-        if not device:
-            reply = (
-                "No connected devices found.\n"
-                "Connect a device using /bind FL-001"
-            )
-
-        else:
-            # Several /status in a row create only one pending command
-            cursor = db.execute("""
-                                UPDATE devices
-                                SET pending_measure = 1
-                                WHERE device_id = ? AND pending_measure = 0
-                                """, (device["device_id"],))
-
-            last = ""
-            if device["last_moisture"] is not None:
-                last = (
-                    f"\n\nLast known reading: "
-                    f"{device['last_moisture']:.1f}% "
-                    f"({fmt_local(device['updated_at'])})"
-                )
-
-            if cursor.rowcount:
-                reply = (
-                        "Request received. The sensor checks for commands "
-                        "every 20 minutes. The result will arrive within "
-                        "20 minutes."
-                        + last
-                )
-            else:
-                reply = (
-                        "A measurement request has already been sent and is "
-                        "waiting for the sensor to wake up. You do not need "
-                        "to request another measurement."
-                        + last
-                )
-
-    await message.answer(reply)
-
-
-# =====================================
-# TELEGRAM: PLANT PHOTO
-# =====================================
-
-PLANT_PROMPT = (
-    "Identify the houseplant in the photo.\n"
-    "Answer strictly in this format:\n"
-    "Plant: <name in English>\n"
-    "Optimal soil moisture: <min>-<max>%\n"
-    "Tips:\n"
-    "1. <short care tip>\n"
-    "2. <short care tip>\n"
-    "The moisture must be a range, not a single number. "
-    "If there is no plant in the photo, answer only: Plant: Unknown\n"
-    "Keep the answer under 400 characters."
-)
-
-
-async def ask_vision(image_b64: str) -> str:
-    response = await vision_client.chat.completions.create(
-        model=VISION_MODEL,
-        max_tokens=300,
-        messages=[{
-            "role": "user",
-            "content": [
-                {"type": "text", "text": PLANT_PROMPT},
-                {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": f"data:image/jpeg;base64,{image_b64}"
-                    },
-                },
-            ],
-        }],
-    )
-    return response.choices[0].message.content or ""
-
-
-def parse_plant_answer(text: str):
-    """Returns (name, min, max, tips) or None if the answer is unusable."""
-
-    name_match = re.search(r"Plant:\s*(.+)", text, re.I)
-    range_match = re.search(
-        r"moisture[^\d]*(\d{1,3}(?:[.,]\d+)?)\s*(?:-|–|—|to)\s*"
-        r"(\d{1,3}(?:[.,]\d+)?)",
-        text,
-        re.I,
-    )
-
-    if not name_match or not range_match:
-        return None
-
-    name = re.sub(r"[^\w\s\-'.()]", "", name_match.group(1)).strip()[:60]
-
-    if not name or name.lower().startswith("unknown"):
-        return None
-
-    min_m = float(range_match.group(1).replace(",", "."))
-    max_m = float(range_match.group(2).replace(",", "."))
-
-    # Sanity check of the range given by the AI
-    if not (0 <= min_m < max_m <= 100):
-        return None
-    if max_m - min_m < 10 or max_m - min_m > 60:
-        return None
-
-    tips_match = re.search(r"Tips?:\s*(.+)", text, re.I | re.S)
-    tips = tips_match.group(1).strip()[:300] if tips_match else ""
-
-    return name, min_m, max_m, tips
-
-
-@dp.message(F.photo)
-async def photo_handler(message: Message):
-
-    with get_db() as db:
-        device = get_user_device(db, message.chat.id)
-
-    if not device:
-        await message.answer(
-            "Please connect your device first: /bind FL-001. "
-            "The photo applies to your connected device."
-        )
-        return
-
-    if not vision_client:
-        await message.answer(
-            "Plant recognition is not configured yet "
-            "(VISION_API_KEY is missing)."
-        )
-        return
-
-    await message.answer("Identifying the plant...")
-
-    try:
-        buffer = io.BytesIO()
-        await message.bot.download(message.photo[-1], destination=buffer)
-        image_b64 = base64.b64encode(buffer.getvalue()).decode()
-
-        answer = await ask_vision(image_b64)
-
-    except Exception as error:
-        log.error("Vision error: %s", error)
-        await message.answer(
-            "I could not reach the recognition service. "
-            "Please try again later."
-        )
-        return
-
-    parsed = parse_plant_answer(answer)
-
-    if not parsed:
-        await message.answer(
-            "I could not identify the plant or its moisture range with "
-            "confidence. Try photographing the whole plant in good light. "
-            "Your previous settings were kept."
-        )
-        return
-
-    name, min_m, max_m, tips = parsed
-
-    with get_db() as db:
-        db.execute("""
-                   UPDATE devices
-                   SET plant_name = ?, min_moisture = ?, max_moisture = ?
-                   WHERE device_id = ?
-                   """, (name, min_m, max_m, device["device_id"]))
-
-        current = ""
-        if device["last_moisture"] is not None:
-            state = moisture_state(device["last_moisture"], min_m, max_m)
-            # Silent re-check so the next measurement doesn't repeat an alert
-            db.execute(
-                "UPDATE devices SET alert_state = ? WHERE device_id = ?",
-                (state, device["device_id"]),
-            )
-            current = (
-                f"\n\nRight now: {device['last_moisture']:.1f}% - "
-                f"{STATE_TEXT[state]}"
-            )
-
-    await message.answer(
-        f"Plant: {name}\n"
-        f"Soil moisture range: {min_m:.0f}-{max_m:.0f}%\n\n"
-        f"{tips}{current}"
-    )
-
-
-# =====================================
-# FASTAPI DATA MODEL
-# =====================================
-
-class MoistureData(BaseModel):
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("""
+              CREATE TABLE IF NOT EXISTS devices (
+                                                     device_id TEXT PRIMARY KEY,
+                                                     api_key TEXT NOT NULL,
+                                                     chat_id INTEGER,
+                                                     plant_name TEXT DEFAULT 'Unknown',
+                                                     min_moisture INTEGER DEFAULT 30,
+                                                     max_moisture INTEGER DEFAULT 70,
+                                                     last_raw INTEGER,
+                                                     last_moisture REAL,
+                                                     updated_at TEXT,
+                                                     last_notify_state TEXT DEFAULT 'unknown'
+              )
+              """)
+    conn.commit()
+    conn.close()
+
+def raw_to_percent(raw: int) -> float:
+    if raw <= DRY_RAW:
+        return 0.0
+    if raw >= WET_RAW:
+        return 100.0
+    return round((raw - DRY_RAW) / (WET_RAW - DRY_RAW) * 100, 1)
+
+# ==================== MODELS ====================
+class MoisturePayload(BaseModel):
     device_id: str
-    raw: int = Field(ge=0, le=4095)
-    api_key: Optional[str] = None
-    type: str = "scheduled"                      # "scheduled" or "manual"
-    age_s: int = Field(default=0, ge=0, le=7 * 24 * 3600)
+    raw: int
+    api_key: str
 
-
-# =====================================
-# API KEY CHECK
-# =====================================
-
-def check_device_key(key) -> bool:
-
-    if not DEVICE_API_KEY or not key:
-        return False
-
-    return secrets.compare_digest(
-        key.encode(),
-        DEVICE_API_KEY.encode()
-    )
-
-
-# =====================================
-# FASTAPI APPLICATION
-# =====================================
+# ==================== FASTAPI + BOT ====================
+bot: Optional[Bot] = None
+dp = Dispatcher()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-
+    global bot
     init_db()
-
-    polling_task = None
-
-    if bot:
-        polling_task = asyncio.create_task(
-            dp.start_polling(bot)
-        )
-
+    if BOT_TOKEN:
+        bot = Bot(token=BOT_TOKEN)
+        asyncio.create_task(dp.start_polling(bot))
     yield
-
     if bot:
-        await dp.stop_polling()
-
-        if polling_task:
-            await polling_task
-
         await bot.session.close()
 
+app = FastAPI(title="FloraLink API", lifespan=lifespan)
 
-app = FastAPI(
-    title="FloraLink API",
-    lifespan=lifespan
-)
+# ==================== TELEGRAM HANDLERS ====================
+@dp.message(Command("start"))
+async def cmd_start(message: Message):
+    text = (
+        "🌿 *FloraLink Bot*\n\n"
+        "I monitor your plant's soil moisture.\n\n"
+        "*Commands:*\n"
+        "/bind <device_id> — Link your device (example: /bind FL-001)\n"
+        "/status — Show the latest measurement stored on the server\n"
+        "/unbind — Unlink the current device\n\n"
+        "The device sends a new measurement every hour."
+    )
+    await message.answer(text, parse_mode=ParseMode.MARKDOWN)
 
+@dp.message(Command("bind"))
+async def cmd_bind(message: Message, command: CommandObject):
+    if not command.args:
+        await message.answer("Usage: /bind FL-001")
+        return
+
+    device_id = command.args.strip().upper()
+    chat_id = message.chat.id
+
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,))
+    row = c.fetchone()
+
+    if not row:
+        # Auto-create for simplicity (change api_key later for production)
+        c.execute(
+            "INSERT INTO devices (device_id, api_key, chat_id) VALUES (?, ?, ?)",
+            (device_id, "CHANGE_ME_TO_SECURE_KEY", chat_id)
+        )
+    else:
+        c.execute("UPDATE devices SET chat_id = ? WHERE device_id = ?", (chat_id, device_id))
+
+    conn.commit()
+    conn.close()
+    await message.answer(f"✅ Device *{device_id}* linked.", parse_mode=ParseMode.MARKDOWN)
+
+@dp.message(Command("unbind"))
+async def cmd_unbind(message: Message):
+    chat_id = message.chat.id
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("UPDATE devices SET chat_id = NULL WHERE chat_id = ?", (chat_id,))
+    conn.commit()
+    conn.close()
+    await message.answer("✅ Device unlinked.")
+
+@dp.message(Command("status"))
+async def cmd_status(message: Message):
+    chat_id = message.chat.id
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("SELECT * FROM devices WHERE chat_id = ?", (chat_id,))
+    row = c.fetchone()
+    conn.close()
+
+    if not row:
+        await message.answer("❌ No device linked. Use /bind first.")
+        return
+
+    if row["last_moisture"] is None:
+        await message.answer("⏳ No measurements yet. The device will send the first one after it connects.")
+        return
+
+    text = (
+        f"📊 *Latest measurement*\n"
+        f"Plant: {row['plant_name']}\n"
+        f"Moisture: *{row['last_moisture']}%* (RAW: {row['last_raw']})\n"
+        f"Range: {row['min_moisture']}–{row['max_moisture']}%\n"
+        f"Updated: {row['updated_at']}"
+    )
+    await message.answer(text, parse_mode=ParseMode.MARKDOWN)
+
+# ==================== API ====================
+@app.post("/api/moisture")
+async def receive_moisture(payload: MoisturePayload):
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("SELECT * FROM devices WHERE device_id = ? AND api_key = ?",
+              (payload.device_id, payload.api_key))
+    device = c.fetchone()
+
+    if not device:
+        conn.close()
+        raise HTTPException(status_code=401, detail="Invalid device or API key")
+
+    moisture = raw_to_percent(payload.raw)
+    now = datetime.now(timezone.utc).isoformat()
+
+    # Overwrite last measurement
+    c.execute("""
+              UPDATE devices
+              SET last_raw = ?, last_moisture = ?, updated_at = ?
+              WHERE device_id = ?
+              """, (payload.raw, moisture, now, payload.device_id))
+
+    # State logic
+    min_m = device["min_moisture"]
+    max_m = device["max_moisture"]
+    if moisture < min_m:
+        state = "low"
+    elif moisture > max_m:
+        state = "high"
+    else:
+        state = "normal"
+
+    last_state = device["last_notify_state"]
+    chat_id = device["chat_id"]
+    plant = device["plant_name"]
+
+    # Notify only on state change (or first time)
+    if chat_id and state != last_state and bot:
+        if state == "low":
+            msg = f"⚠️ *Low moisture!* {plant} is at *{moisture}%* (needs {min_m}–{max_m}%)"
+        elif state == "high":
+            msg = f"⚠️ *High moisture!* {plant} is at *{moisture}%* (needs {min_m}–{max_m}%)"
+        else:
+            msg = f"✅ *Moisture is normal.* {plant}: *{moisture}%* (range {min_m}–{max_m}%)"
+
+        try:
+            await bot.send_message(chat_id, msg, parse_mode=ParseMode.MARKDOWN)
+            c.execute("UPDATE devices SET last_notify_state = ? WHERE device_id = ?",
+                      (state, payload.device_id))
+        except Exception as e:
+            print(f"Telegram send error: {e}")
+
+    conn.commit()
+    conn.close()
+    return {"status": "ok", "moisture": moisture, "state": state}
 
 @app.get("/")
-async def home():
-    return {
-        "project": "FloraLink",
-        "status": "online"
-    }
+async def root():
+    return {"message": "FloraLink API is running"}
 
-
-# =====================================
-# ESP32: WHAT SHOULD I DO NOW?
-# =====================================
-
-@app.get("/api/command")
-async def get_command(
-        device_id: str,
-        x_device_key: Optional[str] = Header(
-            default=None,
-            alias="X-Device-Key"
-        )
-):
-
-    if not check_device_key(x_device_key):
-        raise HTTPException(status_code=401, detail="Invalid device key")
-
-    device_id = normalize_device_id(device_id)
-    now = now_utc()
-
-    with get_db() as db:
-
-        device = db.execute("""
-                            SELECT next_measure_at
-                            FROM devices
-                            WHERE device_id = ?
-                            """, (device_id,)).fetchone()
-
-        if not device:
-            # Unknown device: ask for the first measurement
-            return {"measure": True, "manual": False, "scheduled": True}
-
-        # Atomic: only one wake-up can pick up the command
-        cursor = db.execute("""
-                            UPDATE devices
-                            SET pending_measure = 0
-                            WHERE device_id = ? AND pending_measure = 1
-                            """, (device_id,))
-        manual = cursor.rowcount > 0
-
-        next_at = device["next_measure_at"]
-        scheduled = (
-                not next_at
-                or now >= parse_iso(next_at) - SCHEDULE_TOLERANCE
-        )
-
-    return {
-        "measure": manual or scheduled,
-        "manual": manual,
-        "scheduled": scheduled,
-    }
-
-
-# =====================================
-# ESP32: RECEIVE MEASUREMENT
-# =====================================
-
-@app.post("/api/moisture")
-async def receive_moisture(
-        data: MoistureData,
-        x_device_key: Optional[str] = Header(
-            default=None,
-            alias="X-Device-Key"
-        )
-):
-
-    if not check_device_key(x_device_key or data.api_key):
-        raise HTTPException(status_code=401, detail="Invalid device key")
-
-    device_id = normalize_device_id(data.device_id)
-
-    measured_at = now_utc() - timedelta(seconds=data.age_s)
-    measured_iso = iso(measured_at)
-    moisture = raw_to_percent(data.raw)
-    mtype = "manual" if data.type == "manual" else "scheduled"
-
-    chat_id = None
-    text = None
-
-    with get_db() as db:
-
-        db.execute(
-            "INSERT OR IGNORE INTO devices (device_id) VALUES (?)",
-            (device_id,),
-        )
-
-        device = db.execute(
-            "SELECT * FROM devices WHERE device_id = ?", (device_id,)
-        ).fetchone()
-
-        db.execute("""
-                   INSERT INTO measurements
-                       (device_id, raw, moisture, measured_at, measurement_type)
-                   VALUES (?, ?, ?, ?, ?)
-                   """, (device_id, data.raw, moisture, measured_iso, mtype))
-
-        next_at = iso(advance_schedule(device["next_measure_at"], measured_at))
-
-        is_latest = (
-                device["updated_at"] is None
-                or measured_iso >= device["updated_at"]
-        )
-
-        if not is_latest:
-            # A delayed reading from the device's buffer: history only
-            db.execute(
-                "UPDATE devices SET next_measure_at = ? WHERE device_id = ?",
-                (next_at, device_id),
-            )
-
-        else:
-            min_m, max_m = device_range(device)
-            plant = device["plant_name"] or DEFAULT_PLANT
-            state = moisture_state(moisture, min_m, max_m)
-            previous = device["alert_state"] or "ok"
-
-            db.execute("""
-                       UPDATE devices
-                       SET last_raw = ?,
-                           last_moisture = ?,
-                           updated_at = ?,
-                           next_measure_at = ?,
-                           alert_state = ?
-                       WHERE device_id = ?
-                       """, (data.raw, moisture, measured_iso, next_at, state, device_id))
-
-            chat_id = device["chat_id"]
-
-            if mtype == "manual":
-                text = (
-                    f"Soil moisture ({plant}): {moisture:.1f}% - "
-                    f"{STATE_TEXT[state]}\n"
-                    f"Range: {min_m:.0f}-{max_m:.0f}%\n"
-                    f"Measured: {fmt_local(measured_iso)}"
-                )
-
-            elif state != "ok" and state != previous:
-                if state == "low":
-                    text = (
-                        f"⚠️ {plant}: the soil is too dry - {moisture:.1f}% "
-                        f"(range {min_m:.0f}-{max_m:.0f}%). "
-                        "Time to water."
-                    )
-                else:
-                    text = (
-                        f"⚠️ {plant}: the soil is too wet - "
-                        f"{moisture:.1f}% (range {min_m:.0f}-{max_m:.0f}%). "
-                        "Do not water for now."
-                    )
-
-    if bot and chat_id and text:
-        try:
-            await bot.send_message(chat_id, text)
-        except Exception as error:
-            log.error("Telegram notification error: %s", error)
-
-    return {
-        "success": True,
-        "device_id": device_id,
-        "raw": data.raw,
-        "moisture": moisture,
-    }
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
