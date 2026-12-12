@@ -108,9 +108,9 @@ def moisture_state(moisture: float, min_m: float, max_m: float) -> str:
 
 
 STATE_TEXT = {
-    "ok": "Normal",
-    "low": "Below normal",
-    "high": "Above normal",
+    "ok": "within range",
+    "low": "below range",
+    "high": "above range",
 }
 
 
@@ -253,15 +253,15 @@ async def start_command(message: Message):
                    """, (message.chat.id, iso(now_utc())))
 
     await message.answer(
-        "Hello! This is FloraLink — I monitor the soil moisture "
-        "of your indoor plant.\n\n"
+        "Welcome to FloraLink! I monitor the soil moisture of your "
+        "houseplant.\n\n"
         "Commands:\n"
-        "/bind FL-001 — link a device\n"
-        "/status — request a new measurement\n"
-        "/unbind — unlink a device\n\n"
-        "Send a photo of your plant, and I will identify it and select "
+        "/bind FL-001 - connect a device\n"
+        "/status - request a new measurement\n"
+        "/unbind - disconnect the device\n\n"
+        "Send me a photo of your plant and I will identify it and set "
         "a suitable moisture range.\n\n"
-        "I only send notifications when the moisture level is outside the target range."
+        "I message you on my own only when the moisture goes out of range."
     )
 
 
@@ -275,7 +275,7 @@ async def bind_command(message: Message):
     parts = (message.text or "").split(maxsplit=1)
 
     if len(parts) != 2:
-        await message.answer("Command format:\n/bind FL-001")
+        await message.answer("Please use this format:\n/bind FL-001")
         return
 
     device_id = parts[1].strip().upper()
@@ -289,28 +289,24 @@ async def bind_command(message: Message):
         ).fetchone()
 
         if mine and mine["device_id"] == device_id:
-            reply = f"Device {device_id} is already linked to your account."
+            reply = f"Device {device_id} is already connected to you."
 
         elif mine:
             reply = (
-                f"Device "
-                f"{mine['device_id']} is already linked to your account. One account can be linked to one device.\n"
-                "To link another device, send /unbind first."
+                f"Your account already has device {mine['device_id']}. "
+                "One account can have only one device.\n"
+                "To connect another one, send /unbind first."
             )
 
         elif not device or device["updated_at"] is None:
             reply = (
                 f"Device {device_id} was not found.\n\n"
-                "Turn on the sensor and wait for its first measurement "
-                "(it is sent immediately after startup), then "
-                "try the command again."
+                "Power on the sensor and wait for its first measurement "
+                "(it is sent right after power-on), then try again."
             )
 
         elif device["chat_id"] and device["chat_id"] != chat_id:
-            reply = (
-                f"Device {device_id} is already linked to another "
-                "user."
-            )
+            reply = f"Device {device_id} is already connected to another user."
 
         else:
             db.execute(
@@ -326,13 +322,13 @@ async def bind_command(message: Message):
 
             min_m, max_m = device_range(device)
             reply = (
-                f"Device {device_id} linked successfully!\n\n"
+                f"Device {device_id} has been connected!\n\n"
                 f"Plant: {device['plant_name'] or DEFAULT_PLANT}\n"
-                f"Target moisture range: {min_m:.0f}–{max_m:.0f}%\n"
+                f"Moisture range: {min_m:.0f}-{max_m:.0f}%\n"
                 f"Last measurement: {device['last_moisture']:.1f}% "
                 f"({fmt_local(device['updated_at'])})\n\n"
-                "To identify the plant and set its moisture range automatically, "
-                "send a photo of it."
+                "Send a photo of your plant to set the plant and its "
+                "range automatically."
             )
 
     await message.answer(reply)
@@ -347,7 +343,7 @@ async def unbind_command(message: Message):
         device = get_user_device(db, chat_id)
 
         if not device:
-            reply = "You do not have a linked device."
+            reply = "You have no connected device."
         else:
             db.execute("""
                        UPDATE devices
@@ -358,7 +354,7 @@ async def unbind_command(message: Message):
                 "UPDATE users SET device_id = NULL WHERE chat_id = ?",
                 (chat_id,),
             )
-            reply = f"Device {device['device_id']} unlinked."
+            reply = f"Device {device['device_id']} has been disconnected."
 
     await message.answer(reply)
 
@@ -376,8 +372,8 @@ async def status_command(message: Message):
 
         if not device:
             reply = (
-                "No device is linked to your account.\n"
-                "Link a device using /bind FL-001"
+                "No connected devices found.\n"
+                "Connect a device using /bind FL-001"
             )
 
         else:
@@ -398,15 +394,16 @@ async def status_command(message: Message):
 
             if cursor.rowcount:
                 reply = (
-                        "Request received. The sensor checks for commands every "
-                        "20 minutes. The result will arrive within 20 minutes."
+                        "Request received. The sensor checks for commands "
+                        "every 20 minutes. The result will arrive within "
+                        "20 minutes."
                         + last
                 )
             else:
                 reply = (
-                        "A measurement request has already been sent and is waiting for "
-                        "the sensor to wake up. You do not need to request another "
-                        "measurement."
+                        "A measurement request has already been sent and is "
+                        "waiting for the sensor to wake up. You do not need "
+                        "to request another measurement."
                         + last
                 )
 
@@ -418,16 +415,16 @@ async def status_command(message: Message):
 # =====================================
 
 PLANT_PROMPT = (
-    "Identify the indoor plant in the photo.\n"
-    "Reply strictly in the following format:\n"
+    "Identify the houseplant in the photo.\n"
+    "Answer strictly in this format:\n"
     "Plant: <name in English>\n"
     "Optimal soil moisture: <min>-<max>%\n"
     "Tips:\n"
-    "1. <short care tip in English>\n"
-    "2. <short care tip in English>\n"
-    "Moisture must be given as a range, not a single number. "
-    "If there is no plant in the photo, reply only: Plant: Unknown\n"
-    "Keep the response brief, under 400 characters."
+    "1. <short care tip>\n"
+    "2. <short care tip>\n"
+    "The moisture must be a range, not a single number. "
+    "If there is no plant in the photo, answer only: Plant: Unknown\n"
+    "Keep the answer under 400 characters."
 )
 
 
@@ -493,19 +490,19 @@ async def photo_handler(message: Message):
 
     if not device:
         await message.answer(
-            "First, link a device using /bind FL-001. "
-            "The photo will be used for your linked device."
+            "Please connect your device first: /bind FL-001. "
+            "The photo applies to your connected device."
         )
         return
 
     if not vision_client:
         await message.answer(
             "Plant recognition is not configured yet "
-            "(VISION_API_KEY is not set)."
+            "(VISION_API_KEY is missing)."
         )
         return
 
-    await message.answer("Identifying the plant…")
+    await message.answer("Identifying the plant...")
 
     try:
         buffer = io.BytesIO()
@@ -517,7 +514,7 @@ async def photo_handler(message: Message):
     except Exception as error:
         log.error("Vision error: %s", error)
         await message.answer(
-            "Could not connect to the plant recognition service. "
+            "I could not reach the recognition service. "
             "Please try again later."
         )
         return
@@ -526,9 +523,9 @@ async def photo_handler(message: Message):
 
     if not parsed:
         await message.answer(
-            "Could not confidently identify the plant or determine its moisture range. "
-            "Try taking a photo of the entire plant in good "
-            "lighting. Your previous settings have been preserved."
+            "I could not identify the plant or its moisture range with "
+            "confidence. Try photographing the whole plant in good light. "
+            "Your previous settings were kept."
         )
         return
 
@@ -550,13 +547,13 @@ async def photo_handler(message: Message):
                 (state, device["device_id"]),
             )
             current = (
-                f"\n\nCurrent moisture: {device['last_moisture']:.1f}% — "
+                f"\n\nRight now: {device['last_moisture']:.1f}% - "
                 f"{STATE_TEXT[state]}"
             )
 
     await message.answer(
         f"Plant: {name}\n"
-        f"Target soil moisture: {min_m:.0f}–{max_m:.0f}%\n\n"
+        f"Soil moisture range: {min_m:.0f}-{max_m:.0f}%\n\n"
         f"{tips}{current}"
     )
 
@@ -758,24 +755,24 @@ async def receive_moisture(
 
             if mtype == "manual":
                 text = (
-                    f"Soil moisture ({plant}): {moisture:.1f}% — "
+                    f"Soil moisture ({plant}): {moisture:.1f}% - "
                     f"{STATE_TEXT[state]}\n"
-                    f"Target range: {min_m:.0f}–{max_m:.0f}%\n"
+                    f"Range: {min_m:.0f}-{max_m:.0f}%\n"
                     f"Measured: {fmt_local(measured_iso)}"
                 )
 
             elif state != "ok" and state != previous:
                 if state == "low":
                     text = (
-                        f"⚠️ {plant}: the soil is too dry — {moisture:.1f}% "
-                        f"(target range: {min_m:.0f}–{max_m:.0f}%). "
-                        "Time to water the plant."
+                        f"⚠️ {plant}: the soil is too dry - {moisture:.1f}% "
+                        f"(range {min_m:.0f}-{max_m:.0f}%). "
+                        "Time to water."
                     )
                 else:
                     text = (
-                        f"⚠️ {plant}: the soil is too wet — "
-                        f"{moisture:.1f}% (target range: {min_m:.0f}–{max_m:.0f}%). "
-                        "Do not water the plant for now."
+                        f"⚠️ {plant}: the soil is too wet - "
+                        f"{moisture:.1f}% (range {min_m:.0f}-{max_m:.0f}%). "
+                        "Do not water for now."
                     )
 
     if bot and chat_id and text:
