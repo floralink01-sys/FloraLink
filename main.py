@@ -1,18 +1,17 @@
 import os
 import sqlite3
-import asyncio
 import re
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject
-from aiogram.types import Message
+from aiogram.types import Message, Update
 from aiogram.enums import ParseMode
 
 from google import genai
@@ -23,6 +22,7 @@ load_dotenv()
 # ==================== CONFIG ====================
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")  # e.g. https://floralink.onrender.com/webhook
 DB_PATH = "floralink.db"
 DRY_RAW = 75
 WET_RAW = 600
@@ -80,9 +80,12 @@ async def lifespan(app: FastAPI):
     init_db()
     if BOT_TOKEN:
         bot = Bot(token=BOT_TOKEN)
-        asyncio.create_task(dp.start_polling(bot))
+        if WEBHOOK_URL:
+            await bot.set_webhook(WEBHOOK_URL)
+            print(f"Webhook set to {WEBHOOK_URL}")
     yield
     if bot:
+        await bot.delete_webhook()
         await bot.session.close()
 
 app = FastAPI(title="FloraLink API", lifespan=lifespan)
@@ -164,7 +167,6 @@ async def cmd_status(message: Message):
     )
     await message.answer(text, parse_mode=ParseMode.MARKDOWN)
 
-# ---------- PHOTO HANDLER (Gemini 4 Hydrogen) ----------
 @dp.message(F.photo)
 async def handle_photo(message: Message):
     chat_id = message.chat.id
@@ -187,7 +189,6 @@ async def handle_photo(message: Message):
     await message.answer("🔍 Analyzing the photo with Gemini...")
 
     try:
-        # Download the highest resolution photo
         photo = message.photo[-1]
         file = await bot.get_file(photo.file_id)
         file_bytes = await bot.download_file(file.file_path)
@@ -214,7 +215,6 @@ async def handle_photo(message: Message):
 
         answer = response.text.strip()
 
-        # Parse plant name and moisture range
         plant_match = re.search(r"Plant:\s*(.+)", answer, re.IGNORECASE)
         moisture_match = re.search(r"(\d+)\s*[–-]\s*(\d+)\s*%", answer)
 
@@ -227,7 +227,6 @@ async def handle_photo(message: Message):
         else:
             min_m, max_m = 30, 70
 
-        # Save to database
         conn = get_db()
         c = conn.cursor()
         c.execute(
@@ -247,6 +246,15 @@ async def handle_photo(message: Message):
         print(f"Gemini vision error: {e}")
         await message.answer("❌ Failed to analyze the photo. Please try again later.")
 
+# ==================== WEBHOOK ENDPOINT ====================
+@app.post("/webhook")
+async def webhook(request: Request):
+    if not bot:
+        raise HTTPException(status_code=500, detail="Bot not initialized")
+    update = Update.model_validate(await request.json(), context={"bot": bot})
+    await dp.feed_update(bot, update)
+    return {"ok": True}
+
 # ==================== API ====================
 @app.post("/api/moisture")
 async def receive_moisture(payload: MoisturePayload):
@@ -263,14 +271,12 @@ async def receive_moisture(payload: MoisturePayload):
     moisture = raw_to_percent(payload.raw)
     now = datetime.now(timezone.utc).isoformat()
 
-    # Overwrite last measurement
     c.execute("""
               UPDATE devices
               SET last_raw = ?, last_moisture = ?, updated_at = ?
               WHERE device_id = ?
               """, (payload.raw, moisture, now, payload.device_id))
 
-    # State logic
     min_m = device["min_moisture"]
     max_m = device["max_moisture"]
     if moisture < min_m:
@@ -284,7 +290,6 @@ async def receive_moisture(payload: MoisturePayload):
     chat_id = device["chat_id"]
     plant = device["plant_name"]
 
-    # Notify only on state change (or first time)
     if chat_id and state != last_state and bot:
         if state == "low":
             msg = f"⚠️ *Low moisture!* {plant} is at *{moisture}%* (needs {min_m}–{max_m}%)"
