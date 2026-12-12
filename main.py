@@ -127,24 +127,32 @@ async def bind_command(message: Message):
             "SELECT * FROM devices WHERE device_id = ?", (device_id,)
         ).fetchone()
 
+        # Already linked to this user
         if mine and mine["device_id"] == device_id:
-            reply = f"Device {device_id} is already linked."
+            reply = f"✅ Device *{device_id}* is already linked to you."
+
+        # User already has another device
         elif mine:
-            reply = f"You already have device {mine['device_id']}. Use /unbind first."
+            reply = f"You already have device *{mine['device_id']}*. Use /unbind first."
+
+        # Device exists but is linked to someone else
         elif device and device["chat_id"] and device["chat_id"] != chat_id:
-            reply = f"Device {device_id} is already linked to another user."
+            reply = f"❌ Device *{device_id}* is already linked to another user."
+
+        # Device has never been seen (never sent data)
+        elif not device or device["updated_at"] is None:
+            reply = (
+                f"❌ Device *{device_id}* was not found or has never connected.\n\n"
+                "Power on the sensor and wait until it sends its first measurement, then try again."
+            )
+
+        # Device is free and has been seen → bind it
         else:
-            if not device:
-                db.execute(
-                    "INSERT INTO devices (device_id, chat_id) VALUES (?, ?)",
-                    (device_id, chat_id)
-                )
-            else:
-                db.execute(
-                    "UPDATE devices SET chat_id = ? WHERE device_id = ?",
-                    (chat_id, device_id)
-                )
-            reply = f"✅ Device *{device_id}* linked."
+            db.execute(
+                "UPDATE devices SET chat_id = ? WHERE device_id = ?",
+                (chat_id, device_id)
+            )
+            reply = f"✅ Device *{device_id}* linked successfully."
 
     await message.answer(reply, parse_mode="Markdown")
 
