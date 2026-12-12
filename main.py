@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import asyncio
+import re
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -9,18 +10,26 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject
 from aiogram.types import Message
 from aiogram.enums import ParseMode
+
+from google import genai
+from google.genai import types
 
 load_dotenv()
 
 # ==================== CONFIG ====================
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DB_PATH = "floralink.db"
 DRY_RAW = 75
 WET_RAW = 600
+
+gemini_client = None
+if GEMINI_API_KEY:
+    gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 
 # ==================== DATABASE ====================
 def get_db():
@@ -88,6 +97,7 @@ async def cmd_start(message: Message):
         "/bind <device_id> — Link your device (example: /bind FL-001)\n"
         "/status — Show the latest measurement stored on the server\n"
         "/unbind — Unlink the current device\n\n"
+        "Send a photo of your plant to automatically set the optimal moisture range.\n"
         "The device sends a new measurement every hour."
     )
     await message.answer(text, parse_mode=ParseMode.MARKDOWN)
@@ -107,7 +117,6 @@ async def cmd_bind(message: Message, command: CommandObject):
     row = c.fetchone()
 
     if not row:
-        # Auto-create for simplicity (change api_key later for production)
         c.execute(
             "INSERT INTO devices (device_id, api_key, chat_id) VALUES (?, ?, ?)",
             (device_id, "CHANGE_ME_TO_SECURE_KEY", chat_id)
@@ -154,6 +163,89 @@ async def cmd_status(message: Message):
         f"Updated: {row['updated_at']}"
     )
     await message.answer(text, parse_mode=ParseMode.MARKDOWN)
+
+# ---------- PHOTO HANDLER (Gemini 4 Hydrogen) ----------
+@dp.message(F.photo)
+async def handle_photo(message: Message):
+    chat_id = message.chat.id
+
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("SELECT device_id FROM devices WHERE chat_id = ?", (chat_id,))
+    row = c.fetchone()
+    if not row:
+        conn.close()
+        await message.answer("❌ No device linked. Use /bind first.")
+        return
+    device_id = row["device_id"]
+    conn.close()
+
+    if not gemini_client:
+        await message.answer("❌ Vision AI is not configured (missing GEMINI_API_KEY).")
+        return
+
+    await message.answer("🔍 Analyzing the photo with Gemini...")
+
+    try:
+        # Download the highest resolution photo
+        photo = message.photo[-1]
+        file = await bot.get_file(photo.file_id)
+        file_bytes = await bot.download_file(file.file_path)
+        image_data = file_bytes.read()
+
+        prompt = (
+            "Identify the houseplant in the photo.\n"
+            "Reply in this exact format (nothing else):\n"
+            "Plant: <English name>\n"
+            "Optimal soil moisture: <min>–<max>%\n"
+            "Tips:\n"
+            "1. <short tip>\n"
+            "2. <short tip>\n"
+            "Keep the whole answer under 400 characters."
+        )
+
+        response = gemini_client.models.generate_content(
+            model="gemini-4-hydrogen",
+            contents=[
+                types.Part.from_bytes(data=image_data, mime_type="image/jpeg"),
+                prompt,
+            ],
+        )
+
+        answer = response.text.strip()
+
+        # Parse plant name and moisture range
+        plant_match = re.search(r"Plant:\s*(.+)", answer, re.IGNORECASE)
+        moisture_match = re.search(r"(\d+)\s*[–-]\s*(\d+)\s*%", answer)
+
+        plant_name = plant_match.group(1).strip() if plant_match else "Unknown"
+        if moisture_match:
+            min_m = int(moisture_match.group(1))
+            max_m = int(moisture_match.group(2))
+            min_m = max(5, min(95, min_m))
+            max_m = max(min_m + 5, min(95, max_m))
+        else:
+            min_m, max_m = 30, 70
+
+        # Save to database
+        conn = get_db()
+        c = conn.cursor()
+        c.execute(
+            "UPDATE devices SET plant_name = ?, min_moisture = ?, max_moisture = ? WHERE device_id = ?",
+            (plant_name, min_m, max_m, device_id),
+        )
+        conn.commit()
+        conn.close()
+
+        await message.answer(
+            f"✅ Plant identified and saved!\n\n{answer}\n\n"
+            f"Moisture range set to *{min_m}–{max_m}%* for this device.",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+
+    except Exception as e:
+        print(f"Gemini vision error: {e}")
+        await message.answer("❌ Failed to analyze the photo. Please try again later.")
 
 # ==================== API ====================
 @app.post("/api/moisture")
